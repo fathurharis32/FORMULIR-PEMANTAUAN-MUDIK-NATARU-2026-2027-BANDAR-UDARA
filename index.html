@@ -1654,10 +1654,21 @@
           photoNextSibling = photoSection.nextSibling;
           photoParent.removeChild(photoSection);
         }
-        if (photoSheet && photoSheet.querySelector("div") && photoSheet.querySelector("div").children.length === 0) {
+        if (photoSheet) {
           photoSheet.style.display = "none";
           photoSheet.remove();
         }
+
+        // Hapus .page-sheet yang kosong (misal sisa wadah foto) sebelum html2pdf
+        const removedEmptySheets = [];
+        formEl.querySelectorAll(".page-sheet").forEach((sheet) => {
+          const textLen = (sheet.innerText || "").trim().length;
+          const hasMedia = sheet.querySelector("table, textarea, input, img");
+          if (textLen === 0 && !hasMedia) {
+            removedEmptySheets.push({ el: sheet, parent: sheet.parentNode, next: sheet.nextSibling });
+            sheet.remove();
+          }
+        });
 
         const worker = html2pdf().set({
           margin: 8,
@@ -1676,14 +1687,16 @@
 
         const pdf = await worker.get("pdf");
 
-        // Hapus halaman terakhir kosong yang kadang dihasilkan html2pdf jika konten pas di batas halaman
+        // Hapus halaman terakhir kosong (termasuk halaman yang hanya berisi operator kosong/spasi)
         let totalPages = pdf.internal.getNumberOfPages();
         while (totalPages > 1) {
           const ops = pdf.internal.pages[totalPages];
-          const rawStr = Array.isArray(ops) ? ops.join("") : String(ops || "");
-          // Cek apakah halaman benar-benar tidak punya perintah gambar/teks (hanya reset state/kosong)
-          const hasContent = /(Tj|TJ|Do|re\s+f|re\s+FD|re\s+B|re\s+S|m\s+.*l\s+S)/i.test(rawStr);
-          if (!hasContent) {
+          const rawStr = Array.isArray(ops) ? ops.join("\n") : String(ops || "");
+          const stripped = rawStr
+            .replace(/q\s*|Q\s*|BT\s*|ET\s*|[\d.\-\s]+(cm|rg|RG|g|G|w|J|j|M)\s*/g, "")
+            .trim();
+          const hasRealDrawing = /(Tj|TJ|Do|re\s+[fFsS]|re\s+B|re\s+b|m\s+[\d.\-\s]+l\s+[sS])/i.test(rawStr) && stripped.length > 0;
+          if (!hasRealDrawing) {
             pdf.deletePage(totalPages);
             totalPages = pdf.internal.getNumberOfPages();
           } else {
@@ -1691,7 +1704,13 @@
           }
         }
 
-        // Kembalikan Foto/Dokumentasi ke DOM
+        // Kembalikan sheet kosong yang sempat dilepas & Foto/Dokumentasi ke DOM
+        removedEmptySheets.forEach((item) => {
+          if (item.parent) {
+            if (item.next) item.parent.insertBefore(item.el, item.next);
+            else item.parent.appendChild(item.el);
+          }
+        });
         if (photoSheet && !document.body.contains(photoSheet)) {
           photoSheet.style.display = "";
           formEl.appendChild(photoSheet);
