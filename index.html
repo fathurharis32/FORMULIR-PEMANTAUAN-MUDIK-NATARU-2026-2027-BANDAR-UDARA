@@ -224,6 +224,10 @@
       .page-break-photo:empty {
         display: none !important;
       }
+      .page-sheet:has(> div:empty),
+      .page-sheet:has(> div > .page-break-photo:only-child) {
+        display: none !important;
+      }
       .doc-textarea {
         resize: none !important;
         overflow: visible !important;
@@ -1652,6 +1656,7 @@
         }
         if (photoSheet && photoSheet.querySelector("div") && photoSheet.querySelector("div").children.length === 0) {
           photoSheet.style.display = "none";
+          photoSheet.remove();
         }
 
         const worker = html2pdf().set({
@@ -1672,20 +1677,24 @@
         const pdf = await worker.get("pdf");
 
         // Hapus halaman terakhir kosong yang kadang dihasilkan html2pdf jika konten pas di batas halaman
-        const totalPages = pdf.internal.getNumberOfPages();
-        if (totalPages > 1) {
-          const lastPageText = (await pdf.internal.pages[totalPages]) || "";
-          const isBlankLastPage = Array.isArray(lastPageText)
-            ? lastPageText.join("").trim().length === 0
-            : String(lastPageText).trim().length === 0;
-          if (isBlankLastPage) {
+        let totalPages = pdf.internal.getNumberOfPages();
+        while (totalPages > 1) {
+          const ops = pdf.internal.pages[totalPages];
+          const rawStr = Array.isArray(ops) ? ops.join("") : String(ops || "");
+          // Cek apakah halaman benar-benar tidak punya perintah gambar/teks (hanya reset state/kosong)
+          const hasContent = /(Tj|TJ|Do|re\s+f|re\s+FD|re\s+B|re\s+S|m\s+.*l\s+S)/i.test(rawStr);
+          if (!hasContent) {
             pdf.deletePage(totalPages);
+            totalPages = pdf.internal.getNumberOfPages();
+          } else {
+            break;
           }
         }
 
         // Kembalikan Foto/Dokumentasi ke DOM
-        if (photoSheet) {
+        if (photoSheet && !document.body.contains(photoSheet)) {
           photoSheet.style.display = "";
+          formEl.appendChild(photoSheet);
         }
         if (photoSection && photoParent) {
           if (photoNextSibling) {
