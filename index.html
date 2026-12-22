@@ -1643,32 +1643,16 @@
       try {
         const formEl = document.getElementById("nataruForm");
         photoSection = document.querySelector(".page-break-photo");
-        const photoSheet = photoSection ? photoSection.closest(".page-sheet") : null;
         const photos = await getPhotosFromDB();
 
         document.body.classList.add("pdf-export-mode");
 
-        // Keluarkan sementara Foto/Dokumentasi agar halaman formulir bersih
+        // Keluarkan HANYA blok .page-break-photo (jangan hapus/remove #page-3 agar Wawancara Responden tetap ada)
         if (photoSection) {
           photoParent = photoSection.parentNode;
           photoNextSibling = photoSection.nextSibling;
           photoParent.removeChild(photoSection);
         }
-        if (photoSheet) {
-          photoSheet.style.display = "none";
-          photoSheet.remove();
-        }
-
-        // Hapus .page-sheet yang kosong (misal sisa wadah foto) sebelum html2pdf
-        const removedEmptySheets = [];
-        formEl.querySelectorAll(".page-sheet").forEach((sheet) => {
-          const textLen = (sheet.innerText || "").trim().length;
-          const hasMedia = sheet.querySelector("table, textarea, input, img");
-          if (textLen === 0 && !hasMedia) {
-            removedEmptySheets.push({ el: sheet, parent: sheet.parentNode, next: sheet.nextSibling });
-            sheet.remove();
-          }
-        });
 
         const worker = html2pdf().set({
           margin: 8,
@@ -1681,22 +1665,20 @@
             scrollY: 0,
             backgroundColor: "#ffffff"
           },
-          pagebreak: { mode: ["css", "legacy"], avoid: ["tr", ".temuan-table"] },
+          pagebreak: { mode: ["css", "legacy"], avoid: ["tr", ".temuan-table", "#wawancaraSection table.form-table"] },
           jsPDF: { unit: "mm", format: "a4", orientation: "portrait" }
         }).from(formEl).toPdf();
 
         const pdf = await worker.get("pdf");
 
-        // Hapus halaman terakhir kosong (termasuk halaman yang hanya berisi operator kosong/spasi)
+        // Hapus halaman terakhir jika memang benar-benar kosong (tidak ada gambar/teks/garis)
         let totalPages = pdf.internal.getNumberOfPages();
         while (totalPages > 1) {
           const ops = pdf.internal.pages[totalPages];
           const rawStr = Array.isArray(ops) ? ops.join("\n") : String(ops || "");
-          const stripped = rawStr
-            .replace(/q\s*|Q\s*|BT\s*|ET\s*|[\d.\-\s]+(cm|rg|RG|g|G|w|J|j|M)\s*/g, "")
-            .trim();
-          const hasRealDrawing = /(Tj|TJ|Do|re\s+[fFsS]|re\s+B|re\s+b|m\s+[\d.\-\s]+l\s+[sS])/i.test(rawStr) && stripped.length > 0;
-          if (!hasRealDrawing) {
+          const hasTextOrImage = /(Tj|TJ|Do)\b/i.test(rawStr);
+          const hasStroke = /(\d|\s)(S|s|f|F|B|b)\b/.test(rawStr);
+          if (!hasTextOrImage && !hasStroke) {
             pdf.deletePage(totalPages);
             totalPages = pdf.internal.getNumberOfPages();
           } else {
@@ -1704,17 +1686,7 @@
           }
         }
 
-        // Kembalikan sheet kosong yang sempat dilepas & Foto/Dokumentasi ke DOM
-        removedEmptySheets.forEach((item) => {
-          if (item.parent) {
-            if (item.next) item.parent.insertBefore(item.el, item.next);
-            else item.parent.appendChild(item.el);
-          }
-        });
-        if (photoSheet && !document.body.contains(photoSheet)) {
-          photoSheet.style.display = "";
-          formEl.appendChild(photoSheet);
-        }
+        // Kembalikan Foto/Dokumentasi ke DOM
         if (photoSection && photoParent) {
           if (photoNextSibling) {
             photoParent.insertBefore(photoSection, photoNextSibling);
@@ -1829,10 +1801,6 @@
           closeDriveModal();
         }
       } catch (err) {
-        const photoSheet = photoSection ? photoSection.closest(".page-sheet") : null;
-        if (photoSheet) {
-          photoSheet.style.display = "";
-        }
         if (photoSection && photoParent && !photoSection.parentNode) {
           if (photoNextSibling) {
             photoParent.insertBefore(photoSection, photoNextSibling);
