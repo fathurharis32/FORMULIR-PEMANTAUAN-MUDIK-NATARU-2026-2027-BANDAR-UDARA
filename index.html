@@ -145,7 +145,7 @@
       color: #111827;
     }
 
-    /* Foto Galeri: jaga rasio asli agar tidak gepeng */
+    /* Foto Galeri: jaga rasio asli agar tidak gepeng (landscape & portrait) */
     .photo-card img {
       display: block;
       width: 100%;
@@ -224,10 +224,6 @@
       .page-break-photo:empty {
         display: none !important;
       }
-      .page-sheet:has(> div:empty),
-      .page-sheet:has(> div > .page-break-photo:only-child) {
-        display: none !important;
-      }
       .doc-textarea {
         resize: none !important;
         overflow: visible !important;
@@ -272,15 +268,12 @@
       overflow: visible !important;
     }
     .pdf-export-mode .page-break-photo {
-      page-break-before: always !important;
-      break-before: page !important;
+      page-break-before: auto !important;
+      break-before: auto !important;
       page-break-inside: avoid !important;
       break-inside: avoid !important;
       margin-top: 0 !important;
       padding-top: 0 !important;
-    }
-    .pdf-export-mode .page-sheet:has(.page-break-photo:only-child) {
-      display: none !important;
     }
     /* Jaga agar header Wawancara Pengguna tidak terpisah jauh dari Responden 1 */
     #wawancaraSection > div:first-child {
@@ -932,7 +925,7 @@
           <div id="wawancaraContainer" class="flex flex-col gap-3"></div>
         </div>
 
-        <!-- Foto / Dokumentasi (Disimpan di IndexedDB) -->
+        <!-- Foto / Dokumentasi (Disimpan di IndexedDB; saat ekspor PDF dirender langsung via jsPDF di halaman terpisah tanpa blank page) -->
         <div class="page-break-photo">
           <div class="photo-section-box">
             <div class="photo-section-header flex items-center justify-between">
@@ -1396,7 +1389,6 @@
 
     /**
      * Kompresi foto dengan mempertahankan rasio aspek asli (tanpa cropping/stretching).
-     * Mengembalikan { dataUrl, width, height } agar PDF juga bisa memakai dimensi asli.
      */
     function compressImageKeepRatio(file, maxSide = 1400, quality = 0.82) {
       return new Promise((resolve, reject) => {
@@ -1434,8 +1426,7 @@
     }
 
     /**
-     * Upload foto secara berurutan (sequential) agar semua file yang dipilih masuk ke IndexedDB
-     * tanpa race condition atau terlewat di HP/browser.
+     * Upload foto secara berurutan agar semua file tersimpan ke IndexedDB.
      */
     async function handlePhotoUpload(event) {
       if (!db || isUploadingPhotos) return;
@@ -1523,20 +1514,6 @@
       };
     }
 
-    function updatePhotoCaption(id, caption) {
-      if (!db) return;
-      const tx = db.transaction([STORE_PHOTOS], "readwrite");
-      const store = tx.objectStore(STORE_PHOTOS);
-      const req = store.get(id);
-      req.onsuccess = () => {
-        const item = req.result;
-        if (item) {
-          item.caption = caption;
-          store.put(item);
-        }
-      };
-    }
-
     function deletePhoto(id) {
       if (!db) return;
       const tx = db.transaction([STORE_PHOTOS], "readwrite");
@@ -1602,34 +1579,6 @@
       });
     }
 
-    function isCanvasBlank(canvas) {
-      try {
-        const ctx = canvas.getContext("2d");
-        const w = canvas.width;
-        const h = canvas.height;
-        if (!w || !h) return true;
-        // Sampling grid agar cepat dan tetap akurat mendeteksi halaman putih kosong
-        const stepX = Math.max(1, Math.floor(w / 120));
-        const stepY = Math.max(1, Math.floor(h / 120));
-        const imgData = ctx.getImageData(0, 0, w, h).data;
-        for (let y = 0; y < h; y += stepY) {
-          for (let x = 0; x < w; x += stepX) {
-            const idx = (y * w + x) * 4;
-            const r = imgData[idx];
-            const g = imgData[idx + 1];
-            const b = imgData[idx + 2];
-            const a = imgData[idx + 3];
-            if (a > 10 && (r < 248 || g < 248 || b < 248)) {
-              return false;
-            }
-          }
-        }
-        return true;
-      } catch (e) {
-        return false;
-      }
-    }
-
     function openDriveModal() {
       const savedUrl = localStorage.getItem(GAS_URL_KEY);
       const useUrl = (savedUrl && savedUrl.endsWith("/exec")) ? savedUrl : DEFAULT_GAS_URL;
@@ -1645,6 +1594,30 @@
 
     function closeDriveModal() {
       document.getElementById("driveModal").classList.add("hidden");
+    }
+
+    /**
+     * Deteksi halaman kosong secara akurat menggunakan pdf.getTextContent()
+     * (menghindari bug pada pdf.internal.pages yang berisi operator stream).
+     */
+    async function isPdfPageBlank(pdf, pageNum) {
+      try {
+        const page = await pdf.getPage?.(pageNum);
+        if (page && typeof page.getTextContent === "function") {
+          const tc = await page.getTextContent();
+          const txt = (tc.items || []).map((it) => it.str || "").join("").trim();
+          return txt.length === 0;
+        }
+      } catch (_) {}
+      const raw = pdf.internal.pages[pageNum];
+      if (!raw) return true;
+      const str = Array.isArray(raw) ? raw.join("") : String(raw);
+      // Cek apakah ada teks nyata di luar operator stream standar
+      const stripped = str.replace(/BT[\s\S]*?ET/g, (m) => {
+        const textMatches = m.match(/\(([^)]*)\)/g) || [];
+        return textMatches.join("");
+      }).trim();
+      return stripped.length === 0;
     }
 
     async function sendPdfToGoogleDrive() {
@@ -1667,55 +1640,63 @@
       let photoSection = null;
       let photoParent = null;
       let photoNextSibling = null;
+      let hiddenSheets = [];
 
       try {
-        const sheets = Array.from(document.querySelectorAll("#nataruForm .page-sheet"));
+        const formEl = document.getElementById("nataruForm");
         photoSection = document.querySelector(".page-break-photo");
         const photos = await getPhotosFromDB();
 
         document.body.classList.add("pdf-export-mode");
 
-        // Keluarkan HANYA blok .page-break-photo (jangan hapus #page-3 agar Wawancara Responden tetap ada)
+        // Keluarkan sementara Foto/Dokumentasi agar halaman formulir bersih tanpa page-break kosong
         if (photoSection) {
           photoParent = photoSection.parentNode;
           photoNextSibling = photoSection.nextSibling;
           photoParent.removeChild(photoSection);
         }
 
-        const formEl = document.getElementById("nataruForm");
+        // Sembunyikan sheet yang menjadi kosong setelah photoSection dicabut (mis. page-3)
+        document.querySelectorAll(".page-sheet").forEach((sheet) => {
+          const inner = sheet.firstElementChild;
+          if (!inner || inner.children.length === 0) {
+            sheet.style.display = "none";
+            hiddenSheets.push(sheet);
+          }
+        });
+
+        // Render formulir saja (Halaman 1, 2, dan Wawancara Responden)
         const worker = html2pdf().set({
           margin: 8,
           filename: fileName,
-          image: { type: "jpeg", quality: 0.92 },
+          image: { type: "jpeg", quality: 0.95 },
           html2canvas: {
-            scale: 1.5,
+            scale: 2,
             useCORS: true,
             logging: false,
             scrollY: 0,
             backgroundColor: "#ffffff"
           },
-          pagebreak: {
-            mode: ["css", "legacy"],
-            avoid: ["tr", ".temuan-table", "#wawancaraSection table.form-table", ".photo-card"]
-          },
+          pagebreak: { mode: ["css", "legacy"], avoid: ["tr", ".temuan-table"] },
           jsPDF: { unit: "mm", format: "a4", orientation: "portrait" }
         }).from(formEl).toPdf();
 
         const pdf = await worker.get("pdf");
 
-        // Bersihkan halaman terakhir yang kosong jika ada (aman dari error)
-        const totalPages = pdf.internal.getNumberOfPages();
-        if (totalPages > 1) {
-          const lastPage = pdf.internal.pages[totalPages];
-          const lastStream = Array.isArray(lastPage) ? lastPage.join("\n") : String(lastPage || "");
-          const hasTextOrImage = /\b(Tj|TJ|Do)\b/.test(lastStream);
-          if (!hasTextOrImage) {
-            pdf.deletePage(totalPages);
+        // Bersihkan halaman kosong di akhir formulir sebelum menambah halaman Foto/Dokumentasi
+        while (pdf.internal.getNumberOfPages() > 1) {
+          const lastPage = pdf.internal.getNumberOfPages();
+          if (await isPdfPageBlank(pdf, lastPage)) {
+            pdf.deletePage(lastPage);
+          } else {
+            break;
           }
         }
 
-        // Kembalikan Foto/Dokumentasi ke DOM
-        if (photoSection && photoParent && !photoSection.parentNode) {
+        // Kembalikan sheet & Foto/Dokumentasi ke DOM
+        hiddenSheets.forEach((sheet) => { sheet.style.display = ""; });
+        hiddenSheets = [];
+        if (photoSection && photoParent) {
           if (photoNextSibling) {
             photoParent.insertBefore(photoSection, photoNextSibling);
           } else {
@@ -1723,7 +1704,7 @@
           }
         }
 
-        // Tambahkan halaman Foto/Dokumentasi menggunakan jsPDF langsung agar rasio aspek 100% terjaga (tidak gepeng)
+        // Tambahkan halaman Foto/Dokumentasi langsung via jsPDF (proporsional landscape & portrait, tanpa blank page)
         if (photos.length > 0) {
           const pageWidth = pdf.internal.pageSize.getWidth();
           const pageHeight = pdf.internal.pageSize.getHeight();
@@ -1829,6 +1810,7 @@
           closeDriveModal();
         }
       } catch (err) {
+        hiddenSheets.forEach((sheet) => { sheet.style.display = ""; });
         if (photoSection && photoParent && !photoSection.parentNode) {
           if (photoNextSibling) {
             photoParent.insertBefore(photoSection, photoNextSibling);
