@@ -1602,6 +1602,34 @@
       });
     }
 
+    function isCanvasBlank(canvas) {
+      try {
+        const ctx = canvas.getContext("2d");
+        const w = canvas.width;
+        const h = canvas.height;
+        if (!w || !h) return true;
+        // Sampling grid agar cepat dan tetap akurat mendeteksi halaman putih kosong
+        const stepX = Math.max(1, Math.floor(w / 120));
+        const stepY = Math.max(1, Math.floor(h / 120));
+        const imgData = ctx.getImageData(0, 0, w, h).data;
+        for (let y = 0; y < h; y += stepY) {
+          for (let x = 0; x < w; x += stepX) {
+            const idx = (y * w + x) * 4;
+            const r = imgData[idx];
+            const g = imgData[idx + 1];
+            const b = imgData[idx + 2];
+            const a = imgData[idx + 3];
+            if (a > 10 && (r < 248 || g < 248 || b < 248)) {
+              return false;
+            }
+          }
+        }
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+
     function openDriveModal() {
       const savedUrl = localStorage.getItem(GAS_URL_KEY);
       const useUrl = (savedUrl && savedUrl.endsWith("/exec")) ? savedUrl : DEFAULT_GAS_URL;
@@ -1641,49 +1669,67 @@
       let photoNextSibling = null;
 
       try {
-        const formEl = document.getElementById("nataruForm");
+        const sheets = Array.from(document.querySelectorAll("#nataruForm .page-sheet"));
         photoSection = document.querySelector(".page-break-photo");
         const photos = await getPhotosFromDB();
 
         document.body.classList.add("pdf-export-mode");
 
-        // Keluarkan HANYA blok .page-break-photo (jangan hapus/remove #page-3 agar Wawancara Responden tetap ada)
+        // Keluarkan HANYA blok .page-break-photo (jangan hapus #page-3 agar Wawancara Responden tetap ada)
         if (photoSection) {
           photoParent = photoSection.parentNode;
           photoNextSibling = photoSection.nextSibling;
           photoParent.removeChild(photoSection);
         }
 
-        const worker = html2pdf().set({
+        const { jsPDF } = window.jspdf || (html2pdf().output ? { jsPDF: null } : {});
+        const tempWorker = html2pdf().set({
           margin: 8,
-          filename: fileName,
-          image: { type: "jpeg", quality: 0.95 },
-          html2canvas: {
+          jsPDF: { unit: "mm", format: "a4", orientation: "portrait" }
+        }).from(document.createElement("div")).toPdf();
+        const pdf = await tempWorker.get("pdf");
+
+        const pageWidth = pdf.internal.pageSize.getWidth();
+        const pageHeight = pdf.internal.pageSize.getHeight();
+        const margin = 8;
+        const usableW = pageWidth - margin * 2;
+        const usableH = pageHeight - margin * 2;
+
+        let addedFormPages = 0;
+
+        for (const sheet of sheets) {
+          // Lewati sheet jika tidak punya konten yang terlihat
+          const textLen = (sheet.innerText || "").trim().length;
+          if (textLen === 0) continue;
+
+          const canvas = await html2canvas(sheet, {
             scale: 2,
             useCORS: true,
             logging: false,
             scrollY: 0,
             backgroundColor: "#ffffff"
-          },
-          pagebreak: { mode: ["css", "legacy"], avoid: ["tr", ".temuan-table", "#wawancaraSection table.form-table"] },
-          jsPDF: { unit: "mm", format: "a4", orientation: "portrait" }
-        }).from(formEl).toPdf();
+          });
 
-        const pdf = await worker.get("pdf");
+          if (isCanvasBlank(canvas)) continue;
 
-        // Hapus halaman terakhir jika memang benar-benar kosong (tidak ada gambar/teks/garis)
-        let totalPages = pdf.internal.getNumberOfPages();
-        while (totalPages > 1) {
-          const ops = pdf.internal.pages[totalPages];
-          const rawStr = Array.isArray(ops) ? ops.join("\n") : String(ops || "");
-          const hasTextOrImage = /(Tj|TJ|Do)\b/i.test(rawStr);
-          const hasStroke = /(\d|\s)(S|s|f|F|B|b)\b/.test(rawStr);
-          if (!hasTextOrImage && !hasStroke) {
-            pdf.deletePage(totalPages);
-            totalPages = pdf.internal.getNumberOfPages();
-          } else {
-            break;
+          const imgRatio = canvas.width / canvas.height;
+          let drawW = usableW;
+          let drawH = drawW / imgRatio;
+
+          // Jika satu sheet sedikit melebihi tinggi 1 halaman A4, skalakan pas ke 1 halaman agar tidak memicu halaman kosong
+          if (drawH > usableH) {
+            drawH = usableH;
+            drawW = drawH * imgRatio;
           }
+
+          if (addedFormPages > 0) {
+            pdf.addPage();
+          }
+
+          const imgData = canvas.toDataURL("image/jpeg", 0.94);
+          const x = margin + (usableW - drawW) / 2;
+          pdf.addImage(imgData, "JPEG", x, margin, drawW, drawH, undefined, "FAST");
+          addedFormPages++;
         }
 
         // Kembalikan Foto/Dokumentasi ke DOM
@@ -1697,9 +1743,6 @@
 
         // Tambahkan halaman Foto/Dokumentasi menggunakan jsPDF langsung agar rasio aspek 100% terjaga (tidak gepeng)
         if (photos.length > 0) {
-          const pageWidth = pdf.internal.pageSize.getWidth();
-          const pageHeight = pdf.internal.pageSize.getHeight();
-          const margin = 8;
           const contentWidth = pageWidth - margin * 2;
           const gap = 6;
           const colWidth = (contentWidth - gap) / 2;
